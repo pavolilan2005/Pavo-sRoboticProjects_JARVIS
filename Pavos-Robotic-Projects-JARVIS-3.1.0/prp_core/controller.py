@@ -8,6 +8,7 @@ from .automations import AutomationEngine
 from .capabilities import CapabilityRegistry
 from .event_bus import EventBus
 from .models import ActionResult
+from .module_loader import ModuleLoader
 from .modes import ModeManager
 from .routines import RoutineEngine
 from .storage import JsonStore
@@ -105,8 +106,15 @@ class PRPPlatform:
         self.event_bus.subscribe("routine.*", self._log_event)
         self.event_bus.subscribe("mode.*", self._log_event)
         self.event_bus.subscribe("automation.finished", self._log_event)
+        self._shutdown = False
+        self.module_loader = ModuleLoader(self, self.base_dir / "modules")
         from .runtime import set_platform
         set_platform(self)
+        try:
+            self.module_loader.load_all_sync()
+        except Exception:
+            import logging
+            logging.getLogger("jarvis").exception("Optional modules could not be initialized")
 
     def _register_orchestration_capabilities(self) -> None:
         r = self.registry.register_handler
@@ -148,6 +156,7 @@ class PRPPlatform:
             "devices": self.esp32.list_devices(),
             "audio": self.audio.load(),
             "map": self.navigation.status({}).data,
+            "modules": self.module_loader.list_modules(),
         }
 
     def tool_call(self, name: str, args: dict[str, Any]) -> ActionResult:
@@ -183,6 +192,15 @@ class PRPPlatform:
         if name == "list_home_devices":
             return self.execute("domotics.list", args)
         return self.execute(name, args, confirmed=bool(args.get("confirmed", False)))
+
+    def try_fast_path(self, text: str) -> ActionResult | None:
+        """Handle a module-local command without sending it to Gemini."""
+        matched, raw = self.module_loader.execute_fast_path(text)
+        if not matched:
+            return None
+        if isinstance(raw, ActionResult):
+            return raw.finish()
+        return self.registry._normalize(raw)
 
     def _cap_run_routine(self, params: dict[str, Any]) -> ActionResult:
         return self.run_routine(str(params.get("routine", "")), params.get("variables", {}), bool(params.get("asynchronous", False)))
@@ -303,36 +321,39 @@ class PRPPlatform:
         return self.execute(capability, args)
 
     def shutdown(self) -> None:
-        """Release threads, serial ports and global runtime references."""
+        """Release modules, adapters, worker pools and the global runtime."""
+        if self._shutdown:
+            return
+        self._shutdown = True
+        import logging
+
+        logger = logging.getLogger("jarvis")
+        cleanup_steps = (
+            ("modules", self.module_loader.unload_all_sync),
+            ("automations", self.automations.shutdown),
+            ("modes", self.modes.shutdown),
+            ("routines", self.routines.shutdown),
+            ("ESP32", self.esp32.shutdown),
+            ("navigation", self.navigation.shutdown),
+        )
+        for label, cleanup in cleanup_steps:
+            try:
+                cleanup()
+            except Exception:
+                logger.exception("Could not shut down %s cleanly", label)
         try:
-            self.automations.shutdown()
+            self.registry.shutdown(wait=False)
         except Exception:
-            pass
-        try:
-            self.modes.shutdown()
-        except Exception:
-            pass
-        try:
-            self.routines.shutdown()
-        except Exception:
-            pass
-        try:
-            self.esp32.shutdown()
-        except Exception:
-            pass
-        try:
-            self.navigation.shutdown()
-        except Exception:
-            pass
+            logger.exception("Could not shut down the capability executor")
         try:
             self.event_bus.stop()
         except Exception:
-            pass
+            logger.exception("Could not shut down the event bus")
         try:
             from .runtime import set_platform
             set_platform(None)
         except Exception:
-            pass
+            logger.exception("Could not release the global runtime reference")
 
     def _confirm(self, title: str, message: str) -> bool:
         if self.ui and hasattr(self.ui, "confirm_action"):

@@ -16,9 +16,10 @@
     }
     html, body, #cesiumContainer { width:100%; height:100%; margin:0; overflow:hidden; background:#020a12; }
     body { font-family: Consolas, "Courier New", monospace; }
-    .cesium-viewer-bottom, .cesium-viewer-toolbar, .cesium-viewer-animationContainer,
+    .cesium-viewer-toolbar, .cesium-viewer-animationContainer,
     .cesium-viewer-timelineContainer, .cesium-viewer-fullscreenContainer { display:none !important; }
     .cesium-widget-credits { color:#73cfe4 !important; text-shadow:0 0 4px #000; font-size:10px; }
+    .cesium-viewer-bottom { left:auto !important; right:12px !important; bottom:7px !important; }
     #hud { position:absolute; inset:0; pointer-events:none; overflow:hidden; }
     #vignette { position:absolute; inset:0; box-shadow:inset 0 0 130px 45px rgba(0,8,18,.9); }
     #grid { position:absolute; inset:0; opacity:.16; background-image:
@@ -43,6 +44,14 @@
       letter-spacing:1px; font-size:11px; text-transform:uppercase; }
     #mode { color:var(--green); font-weight:bold; }
     #coords { color:#6da8bb; margin-top:4px; }
+    #controls { position:absolute; right:18px; top:16px; padding:7px 10px; color:var(--ice);
+      background:rgba(2,10,18,.72); border:1px solid rgba(0,234,255,.42);
+      letter-spacing:1px; font-size:10px; pointer-events:none; }
+    #zoomControls { position:absolute; right:18px; top:58px; display:flex; flex-direction:column; gap:6px; pointer-events:auto; }
+    #zoomControls button { width:38px; height:38px; border:1px solid rgba(0,234,255,.7); border-radius:9px;
+      background:rgba(2,10,18,.88); color:var(--cyan); font: bold 23px Consolas, monospace; cursor:pointer; }
+    #zoomControls button:hover { background:rgba(0,234,255,.2); color:#fff; }
+    #zoomControls button:active { background:var(--cyan); color:var(--void); }
     #loading { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--cyan);
       background:#020a12; z-index:20; letter-spacing:3px; font-weight:bold; }
     #loading.hidden { opacity:0; pointer-events:none; transition:opacity .7s; }
@@ -52,6 +61,11 @@
   <div id="cesiumContainer"></div>
   <div id="hud">
     <div id="grid"></div><div id="vignette"></div><div id="scan"></div><div id="ring"></div><div id="reticle"></div>
+    <div id="controls">ARRASTRA PARA ROTAR · RUEDA PARA ACERCAR · CLIC DERECHO PARA ALEJAR</div>
+    <div id="zoomControls" aria-label="Controles de zoom">
+      <button id="zoomIn" type="button" title="Acercar" aria-label="Acercar">+</button>
+      <button id="zoomOut" type="button" title="Alejar" aria-label="Alejar">−</button>
+    </div>
     <div id="status"><div id="mode">PRP HOLOGRAPHIC NAVIGATION</div><div id="coords">LAT -- · LON -- · ALT --</div></div>
   </div>
   <div id="loading">INICIALIZANDO GLOBO TÁCTICO...</div>
@@ -93,19 +107,12 @@
 
   function styleLayer(layer, mode){
     if(!layer) return;
-    if(mode === 'street'){
-      layer.brightness = .62;
-      layer.contrast = 1.34;
-      layer.saturation = .42;
-      layer.gamma = .92;
-      layer.hue = .46;
-    } else {
-      layer.brightness = .48;
-      layer.contrast = 1.55;
-      layer.saturation = .28;
-      layer.gamma = .82;
-      layer.hue = .48;
-    }
+    // Keep the satellite and street imagery close to its source colors.
+    layer.brightness = 1.0;
+    layer.contrast = 1.05;
+    layer.saturation = 1.0;
+    layer.gamma = 1.0;
+    layer.hue = 0.0;
   }
 
   function naturalEarthProvider(){
@@ -193,12 +200,17 @@
   window.prpMap = {
     flyTo(lat, lon, height, label){
       lat=Number(lat); lon=Number(lon); height=altitudeFor(height);
+      if(!Number.isFinite(lat) || !Number.isFinite(lon)) return;
       selected={lat,lon,height,label:label||''};
+      viewer.camera.cancelFlight();
       viewer.camera.flyTo({
+        // Keep the searched coordinate under the center reticle. The user can
+        // then tilt and orbit freely to inspect the satellite imagery.
         destination:Cesium.Cartesian3.fromDegrees(lon,lat,height),
-        orientation:{heading:0,pitch:Cesium.Math.toRadians(height<15000?-52:-88),roll:0},
-        duration:2.8,
-        easingFunction:Cesium.EasingFunction.QUADRATIC_IN_OUT
+        orientation:{heading:0,pitch:Cesium.Math.toRadians(-90),roll:0},
+        duration:3.2,
+        easingFunction:Cesium.EasingFunction.QUADRATIC_IN_OUT,
+        complete:function(){report('fly_complete',{lat,lon,height,label:label||''});}
       });
       if(label){ this.addMarker(lat,lon,label,true); }
       document.getElementById('mode').textContent='NAVEGANDO · ' + escapeText(label||'COORDENADAS');
@@ -233,7 +245,12 @@
     },
     clearMarkers(){ viewer.entities.removeAll(); markerCounter=0; report('markers_cleared',{}); },
     setOrbit(enabled){ orbitEnabled=!!enabled; document.getElementById('mode').textContent=orbitEnabled?'ÓRBITA AUTOMÁTICA':'NAVEGACIÓN MANUAL'; },
-    zoom(delta){ viewer.camera.zoomIn(Number(delta)||100000); },
+    zoom(direction){
+      const height=viewer.camera.positionCartographic.height;
+      const step=Math.max(120,Math.min(2500000,height*0.42));
+      if(Number(direction)>=0) viewer.camera.zoomIn(step); else viewer.camera.zoomOut(step);
+      report('zoom',{height:viewer.camera.positionCartographic.height});
+    },
     async setStreetStyle(enabled){
       return await activateBasemap(enabled ? 'street' : 'imagery');
     },
@@ -246,6 +263,8 @@
     }
   };
 
+  document.getElementById('zoomIn').addEventListener('click',function(){window.prpMap.zoom(1);});
+  document.getElementById('zoomOut').addEventListener('click',function(){window.prpMap.zoom(-1);});
   viewer.clock.onTick.addEventListener(function(){ if(orbitEnabled){ viewer.camera.rotateRight(orbitSpeed); } });
   viewer.camera.changed.addEventListener(function(){
     const c=viewer.camera.positionCartographic;

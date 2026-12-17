@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import threading
 from typing import Any, Callable
 
@@ -25,15 +26,36 @@ class CapabilityRegistry:
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=8, thread_name_prefix="JarvisCapability"
         )
+        self._closed = False
+        self._logger = logging.getLogger("jarvis.capabilities")
 
     def register(self, capability: Capability, replace: bool = False) -> None:
         with self._lock:
+            if self._closed:
+                raise CapabilityError("Capability registry is shut down")
             if capability.name in self._items and not replace:
                 raise CapabilityError(f"Capability already registered: {capability.name}")
             self._items[capability.name] = capability
         self.event_bus.publish(
             "capability.registered", {"capability": capability.public_dict()}, "core"
         )
+
+    def unregister(self, name: str) -> bool:
+        """Remove a capability without disturbing registrations owned by others."""
+        with self._lock:
+            removed = self._items.pop(name, None)
+        if removed is not None:
+            self.event_bus.publish("capability.unregistered", {"name": name}, "core")
+            return True
+        return False
+
+    def shutdown(self, wait: bool = False) -> None:
+        """Reject new work and cancel queued capability calls during shutdown."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._executor.shutdown(wait=wait, cancel_futures=True)
 
     def register_handler(
         self,
@@ -81,6 +103,11 @@ class CapabilityRegistry:
         confirmed: bool = False,
         timeout: float | None = None,
     ) -> ActionResult:
+        with self._lock:
+            if self._closed:
+                return ActionResult.failure(
+                    "El núcleo de capacidades está cerrándose.", error="registry_shutdown"
+                )
         capability = self.get(name)
         if not capability:
             return ActionResult.failure(
@@ -102,9 +129,16 @@ class CapabilityRegistry:
         self.event_bus.publish(
             "capability.started", {"name": name, "params": params}, "capability_registry"
         )
-        future = self._executor.submit(capability.handler, params)
         try:
-            raw = future.result(timeout=timeout or capability.timeout_seconds)
+            future = self._executor.submit(capability.handler, params)
+        except RuntimeError as exc:
+            return ActionResult.failure(
+                "No se pudo iniciar la capacidad porque el núcleo está cerrándose.",
+                error=type(exc).__name__,
+            )
+        try:
+            effective_timeout = capability.timeout_seconds if timeout is None else timeout
+            raw = future.result(timeout=effective_timeout)
             result = self._normalize(raw)
             if capability.verifier and result.ok:
                 try:
@@ -116,12 +150,21 @@ class CapabilityRegistry:
                         )
                 except Exception as exc:
                     result.warnings.append(f"No se pudo verificar: {exc}")
-        except concurrent.futures.TimeoutError:
-            future.cancel()
-            result = ActionResult.failure(
-                f"La acción '{name}' excedió el tiempo límite.", error="timeout"
-            )
+        except concurrent.futures.TimeoutError as exc:
+            if future.done():
+                self._logger.exception("Capability %s raised TimeoutError", name)
+                result = ActionResult.failure(
+                    f"Falló la acción '{name}': {exc}", error=type(exc).__name__
+                )
+            else:
+                cancelled = future.cancel()
+                result = ActionResult.failure(
+                    f"La acción '{name}' excedió el tiempo límite.",
+                    error="timeout",
+                    cancellation_requested=cancelled,
+                )
         except Exception as exc:
+            self._logger.exception("Capability %s failed", name)
             result = ActionResult.failure(
                 f"Falló la acción '{name}': {exc}", error=type(exc).__name__
             )

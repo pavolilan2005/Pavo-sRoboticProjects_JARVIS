@@ -63,7 +63,9 @@ Una capacidad es una acción con nombre estable, parámetros y resultado estruct
 
 ## ESP32
 
-Solo `ESP32Adapter` importa PySerial y crea objetos `serial.Serial`.
+`ESP32Adapter` es el propietario único de las conexiones ESP32. Abre USB serial
+con PySerial o Wi-Fi mediante sockets TCP; cada nodo mantiene una sola conexión
+activa y usa mensajes JSON delimitados por línea con `jarvis-node-v1`.
 
 ```text
 UI / voz / rutina
@@ -73,12 +75,11 @@ PRPPlatform
        │
        ▼
 ESP32Adapter
+       ├── USB serial
+       └── Wi-Fi / TCP
        │
        ▼
-Una conexión por nodo
-       │
-       ▼
-Firmware jarvis-node-v1
+Firmware ESP-IDF · jarvis-node-v1
 ```
 
 Los dispositivos son entidades lógicas. JARVIS controla `ventilador`, `foco` o cualquier alias; el adaptador resuelve el nodo y GPIO correspondiente.
@@ -120,7 +121,7 @@ Gemini / comando local / UI
  HolographicMapWidget
             │
             ▼
- CesiumJS + Qt WebEngine
+ Qt painter + OpenCV projection + Natural Earth GeoJSON
 ```
 
 La UI no realiza peticiones de geocodificación. `NavigationAdapter` es el único propietario de la búsqueda, caché y persistencia de ubicaciones.

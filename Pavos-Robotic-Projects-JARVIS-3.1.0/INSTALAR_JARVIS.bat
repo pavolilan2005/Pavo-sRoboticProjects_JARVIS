@@ -25,7 +25,19 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 set "PY=.venv\Scripts\python.exe"
+%PY% -c "import sys; raise SystemExit(0 if (3,11) <= sys.version_info < (3,13) else 1)"
+if errorlevel 1 goto :venv_error
+
+%PY% -m pip --version >nul 2>&1
+if errorlevel 1 (
+    echo pip no esta disponible en .venv. Restaurando pip incluido con Python...
+    %PY% -m ensurepip --upgrade
+    if errorlevel 1 goto :pip_error
+)
+
 %PY% -m pip install --upgrade pip setuptools wheel || goto :error
+rem Evita mezclar wheels que escriben sobre el mismo paquete cv2.
+%PY% -m pip uninstall -y opencv-python opencv-python-headless opencv-contrib-python-headless >nul 2>&1
 %PY% -m pip install -r requirements.txt || goto :error
 %PY% -m playwright install chromium
 
@@ -42,5 +54,20 @@ exit /b 0
 :error
 echo.
 echo La instalacion fallo. Revisa el mensaje anterior.
+pause
+exit /b 1
+
+:venv_error
+echo.
+echo El entorno .venv no usa Python 3.11 o 3.12.
+echo Revisa la version indicada en .venv\pyvenv.cfg y vuelve a ejecutar el instalador.
+pause
+exit /b 1
+
+:pip_error
+echo.
+echo No se pudo recuperar pip mediante ensurepip.
+echo Repara Python 3.11 o 3.12 e incluye el componente pip.
+echo Despues vuelve a ejecutar INSTALAR_JARVIS.bat.
 pause
 exit /b 1

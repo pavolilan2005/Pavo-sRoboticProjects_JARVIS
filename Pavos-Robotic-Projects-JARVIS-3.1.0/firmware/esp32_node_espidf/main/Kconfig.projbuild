@@ -1,0 +1,15 @@
+menu "JARVIS ESP32"
+
+config PRP_WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+    help
+        Wi-Fi network used by the JARVIS TCP control server.
+
+config PRP_WIFI_PASSWORD
+    string "Wi-Fi password"
+    default ""
+    help
+        Password for the configured Wi-Fi network.
+
+endmenu

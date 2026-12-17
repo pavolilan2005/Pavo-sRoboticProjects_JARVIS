@@ -112,21 +112,27 @@ class NavigationAdapter:
 
     @staticmethod
     def _height_for(item: dict[str, Any]) -> float:
-        place_type = str(item.get("type") or item.get("addresstype") or "").lower()
+        # Nominatim's `type` is often the broad OSM feature (for example,
+        # "administrative"). `addresstype` contains the useful camera scope.
+        place_type = str(item.get("addresstype") or item.get("type") or "").lower()
         category = str(item.get("category") or "").lower()
         if place_type in {"country", "continent"}:
-            return 2_600_000
+            return 3_200_000
         if place_type in {"state", "region", "province"}:
-            return 850_000
+            return 750_000
         if place_type in {"county", "municipality"}:
-            return 260_000
+            return 180_000
         if place_type in {"city", "town"}:
-            return 75_000
-        if place_type in {"village", "suburb", "neighbourhood"}:
-            return 25_000
+            return 28_000
+        if place_type in {"village", "suburb", "neighbourhood", "quarter"}:
+            return 10_000
+        if place_type in {"house", "building", "amenity", "shop", "tourism", "historic", "attraction"}:
+            return 2_000
+        if place_type in {"road", "street"}:
+            return 4_500
         if category in {"tourism", "historic", "amenity", "building"}:
-            return 3_500
-        return 18_000
+            return 2_000
+        return 7_500
 
     def _format_result(self, raw: dict[str, Any]) -> dict[str, Any]:
         display = str(raw.get("display_name") or "Ubicación")
@@ -137,6 +143,7 @@ class NavigationAdapter:
             "lat": float(raw["lat"]),
             "lon": float(raw["lon"]),
             "type": str(raw.get("type") or raw.get("addresstype") or "lugar"),
+            "addresstype": str(raw.get("addresstype") or ""),
             "category": str(raw.get("category") or raw.get("class") or "place"),
             "importance": float(raw.get("importance") or 0.0),
             "height": self._height_for(raw),

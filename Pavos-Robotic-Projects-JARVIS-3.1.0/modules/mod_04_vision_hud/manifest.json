@@ -1,0 +1,10 @@
+{
+  "id": "mod_04_vision_hud",
+  "name": "VISIÓN",
+  "icon": "◉",
+  "version": "1.1.0",
+  "order": 40,
+  "enabled": true,
+  "permissions": ["camera_on_user_request", "local_object_and_hand_recognition", "save_camera_snapshot_on_user_request", "send_camera_snapshot_to_gemini_on_user_request"],
+  "entry_point": "plugin.py:Plugin"
+}

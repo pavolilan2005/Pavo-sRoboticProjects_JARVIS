@@ -1,0 +1,10 @@
+{
+  "id": "mod_06_settings_flasher",
+  "name": "ESP-IDF",
+  "icon": "⚙",
+  "version": "1.0.0",
+  "order": 60,
+  "enabled": true,
+  "permissions": ["read_esp32_configuration", "export_esp_idf_project"],
+  "entry_point": "plugin.py:Plugin"
+}

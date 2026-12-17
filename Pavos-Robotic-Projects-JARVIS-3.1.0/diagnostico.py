@@ -37,6 +37,8 @@ def main() -> int:
         "sounddevice": "sounddevice",
         "PyQt6": "PyQt6",
         "PyQt6.QtWebEngineWidgets": "PyQt6-WebEngine",
+        "cv2": "opencv-contrib-python",
+        "mediapipe": "mediapipe",
         "serial": "pyserial",
         "numpy": "numpy",
         "PIL": "Pillow",
@@ -52,6 +54,35 @@ def main() -> int:
         except Exception as exc:
             failures += 1
             status(False, package, f"{type(exc).__name__}: {exc}")
+
+    try:
+        cv2 = importlib.import_module("cv2")
+        detector_ok = callable(getattr(cv2, "CascadeClassifier", None))
+        status(detector_ok, "Detector Haar de OpenCV", f"OpenCV {getattr(cv2, '__version__', 'desconocido')}")
+        if not detector_ok:
+            failures += 1
+    except Exception as exc:
+        failures += 1
+        status(False, "Detector Haar de OpenCV", f"{type(exc).__name__}: {exc}")
+
+    for relative in (
+        "assets/models/efficientdet_lite0.tflite",
+        "assets/models/hand_landmarker.task",
+    ):
+        model_ok = (BASE / relative).is_file()
+        status(model_ok, f"Modelo local {Path(relative).name}")
+        if not model_ok:
+            failures += 1
+
+    try:
+        qt_gui = importlib.import_module("PyQt6.QtGui")
+        filesystem_model_ok = hasattr(qt_gui, "QFileSystemModel")
+        status(filesystem_model_ok, "PyQt6 QFileSystemModel en QtGui")
+        if not filesystem_model_ok:
+            failures += 1
+    except Exception as exc:
+        failures += 1
+        status(False, "PyQt6 QFileSystemModel en QtGui", f"{type(exc).__name__}: {exc}")
 
     config = BASE / "config" / "api_keys.json"
     try:

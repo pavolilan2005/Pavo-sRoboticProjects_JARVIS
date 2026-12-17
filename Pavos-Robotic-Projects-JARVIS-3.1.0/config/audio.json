@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "input_device": 1,
+  "input_device": 3,
   "output_device": 5,
   "sensitivity": 52,
   "input_gain": 1.4,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import threading
 import unicodedata
 import time
@@ -77,24 +78,78 @@ DEFAULT_SCENES = {
 @dataclass
 class NodeConnection:
     node_id: str
+    transport: str
     port: str
     baudrate: int
+    host: str = ""
+    tcp_port: int = 8765
     handle: Any = None
     lock: threading.RLock = field(default_factory=threading.RLock)
     last_seen: float = 0.0
     last_error: str = ""
 
 
+class _SocketLineHandle:
+    """Small socket adapter exposing the line methods used by the serial path."""
+
+    def __init__(self, sock: socket.socket):
+        self.socket = sock
+        self.buffer = bytearray()
+
+    @property
+    def is_open(self) -> bool:
+        return self.socket.fileno() >= 0
+
+    def settimeout(self, timeout: float) -> None:
+        self.socket.settimeout(timeout)
+
+    def reset_input_buffer(self) -> None:
+        self.buffer.clear()
+
+    def write(self, data: bytes) -> int:
+        self.socket.sendall(data)
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+    def readline(self) -> bytes:
+        while True:
+            newline = self.buffer.find(b"\n")
+            if newline >= 0:
+                line = bytes(self.buffer[: newline + 1])
+                del self.buffer[: newline + 1]
+                return line
+            try:
+                chunk = self.socket.recv(4096)
+            except socket.timeout:
+                return b""
+            if not chunk:
+                self.close()
+                return b""
+            self.buffer.extend(chunk)
+
+    def close(self) -> None:
+        try:
+            self.socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.socket.close()
+
+
 class ESP32Adapter:
     """Configurable ESP32 node manager.
 
     Nodes use the newline-delimited JSON protocol ``jarvis-node-v1``.
-    This adapter is the only owner of serial ports in the desktop project.
+    This adapter owns serial and Wi-Fi/TCP node connections in the desktop project.
     """
 
     VALID_TYPES = {"digital_output", "digital_input", "pwm_output", "analog_input"}
+    MAX_DEVICES_PER_NODE = 24
+    MAX_PWM_DEVICES_PER_NODE = 8
     RESERVED_ESP32_PINS = {6, 7, 8, 9, 10, 11}
-    INPUT_ONLY_ESP32_PINS = {34, 35, 36, 39}
+    INPUT_ONLY_ESP32_PINS = set(range(34, 40))
+    ADC1_ESP32_PINS = set(range(32, 40))
 
     def __init__(
         self,
@@ -149,14 +204,22 @@ class ESP32Adapter:
         node["id"] = self._slug(node.get("id") or node.get("name") or "esp32")
         node.setdefault("name", node["id"])
         node.setdefault("transport", "serial")
+        node["transport"] = str(node["transport"]).strip().lower()
+        if node["transport"] == "tcp":
+            node["transport"] = "wifi"
+        if node["transport"] not in {"serial", "wifi"}:
+            raise ValueError("El transporte ESP32 debe ser 'serial' o 'wifi'.")
         node.setdefault("protocol", "jarvis-node-v1")
         node.setdefault("baudrate", 115200)
+        node.setdefault("host", "")
+        node.setdefault("tcp_port", 8765)
         node.setdefault("enabled", True)
         data = self.nodes_store.load()
         items = data.setdefault("nodes", [])
         for i, existing in enumerate(items):
             if existing.get("id") == node["id"]:
-                if existing.get("port") != node.get("port") or existing.get("baudrate") != node.get("baudrate"):
+                connection_keys = ("transport", "port", "baudrate", "host", "tcp_port")
+                if any(existing.get(key) != node.get(key) for key in connection_keys):
                     self.disconnect(node["id"])
                 items[i] = node
                 break
@@ -175,7 +238,10 @@ class ESP32Adapter:
         return len(data["nodes"]) < before
 
     def list_devices(self) -> list[dict[str, Any]]:
-        return list(self.devices_store.load().get("devices", []))
+        return [
+            {**device, "state": self._last_state.get(str(device.get("id", "")))}
+            for device in self.devices_store.load().get("devices", [])
+        ]
 
     def get_device(self, name: str) -> dict[str, Any] | None:
         """Resolve a spoken/logical name against IDs, names and aliases.
@@ -269,6 +335,7 @@ class ESP32Adapter:
         before = len(data.get("devices", []))
         data["devices"] = [d for d in data.get("devices", []) if d.get("id") != device_id]
         self.devices_store.save(data)
+        self._last_state.pop(device_id, None)
         return len(data["devices"]) < before
 
     def validate_device(self, device: dict[str, Any], previous_id: str | None = None) -> None:
@@ -285,10 +352,17 @@ class ESP32Adapter:
             raise ValueError(f"Tipo de dispositivo inválido: {device_type}")
         if device_type in {"digital_output", "pwm_output"} and pin in self.INPUT_ONLY_ESP32_PINS:
             raise ValueError(f"GPIO {pin} es solo de entrada.")
+        if device_type == "analog_input" and pin not in self.ADC1_ESP32_PINS:
+            raise ValueError("La entrada analógica debe usar GPIO 32–39 (ADC1), compatible con Wi-Fi.")
         ignored_ids = {str(device.get("id", ""))}
         if previous_id:
             ignored_ids.add(self._slug(previous_id))
-        for existing in self.list_devices():
+        devices_for_node = [existing for existing in self.list_devices() if existing.get("node") == node_id]
+        if len(devices_for_node) >= self.MAX_DEVICES_PER_NODE and not any(existing.get("id") in ignored_ids for existing in devices_for_node):
+            raise ValueError(f"Un nodo admite hasta {self.MAX_DEVICES_PER_NODE} periféricos.")
+        if device_type == "pwm_output" and sum(existing.get("type") == "pwm_output" for existing in devices_for_node) >= self.MAX_PWM_DEVICES_PER_NODE and not any(existing.get("id") in ignored_ids and existing.get("type") == "pwm_output" for existing in devices_for_node):
+            raise ValueError(f"El firmware ESP-IDF admite hasta {self.MAX_PWM_DEVICES_PER_NODE} salidas PWM por nodo.")
+        for existing in devices_for_node:
             if existing.get("id") not in ignored_ids and existing.get("node") == node_id and int(existing.get("pin", -2)) == pin:
                 raise ValueError(f"GPIO {pin} ya está asignado a '{existing.get('name')}'.")
 
@@ -296,32 +370,61 @@ class ESP32Adapter:
         node = self._get_node(node_id)
         if not node:
             return ActionResult.failure(f"No existe el nodo '{node_id}'.")
-        if serial is None:
-            return ActionResult.failure("PySerial no está instalado.")
-        port = str(node.get("port", "")).strip()
-        if not port:
-            return ActionResult.failure(f"El nodo {node_id} no tiene puerto configurado.")
+        if not node.get("enabled", True):
+            return ActionResult.failure(f"El nodo {node_id} está deshabilitado.")
+        transport = str(node.get("transport", "serial")).strip().lower()
+        if transport == "tcp":
+            transport = "wifi"
+        if transport == "serial":
+            if serial is None:
+                return ActionResult.failure("PySerial no está instalado.")
+            endpoint = str(node.get("port", "")).strip()
+            if not endpoint:
+                return ActionResult.failure(f"El nodo {node_id} no tiene puerto serial configurado.")
+        elif transport == "wifi":
+            host = str(node.get("host", "")).strip()
+            try:
+                tcp_port = int(node.get("tcp_port", 8765))
+            except (TypeError, ValueError):
+                return ActionResult.failure(f"Puerto TCP inválido para {node_id}.")
+            if not host or not 1 <= tcp_port <= 65535:
+                return ActionResult.failure(f"Configura una IP/host y puerto TCP válidos para {node_id}.")
+            endpoint = f"{host}:{tcp_port}"
+        else:
+            return ActionResult.failure(f"Transporte no soportado para {node_id}: {transport}.")
         with self._connections_lock:
             conn = self._connections.get(node_id)
             if not conn:
-                conn = NodeConnection(node_id=node_id, port=port, baudrate=int(node.get("baudrate", 115200)))
+                conn = NodeConnection(
+                    node_id=node_id,
+                    transport=transport,
+                    port=str(node.get("port", "")),
+                    baudrate=int(node.get("baudrate", 115200)),
+                    host=str(node.get("host", "")),
+                    tcp_port=int(node.get("tcp_port", 8765)),
+                )
                 self._connections[node_id] = conn
         with conn.lock:
             try:
                 if conn.handle and conn.handle.is_open:
-                    return ActionResult.success(f"{node.get('name')} ya está conectado.", node=node)
-                conn.handle = serial.Serial(port, conn.baudrate, timeout=0.15, write_timeout=1.0)
-                time.sleep(float(node.get("boot_wait", 1.2)))
+                    return ActionResult.success(f"{node.get('name')} ya está conectado por {transport}.", node=node)
+                if transport == "serial":
+                    conn.handle = serial.Serial(endpoint, conn.baudrate, timeout=0.15, write_timeout=1.0)
+                    time.sleep(float(node.get("boot_wait", 1.2)))
+                else:
+                    sock = socket.create_connection((conn.host, conn.tcp_port), timeout=float(node.get("connect_timeout", 3.0)))
+                    sock.settimeout(0.15)
+                    conn.handle = _SocketLineHandle(sock)
                 conn.handle.reset_input_buffer()
                 hello = self._request(conn, {"op": "hello"}, timeout=2.0)
                 conn.last_seen = time.time()
                 conn.last_error = ""
                 self.event_bus.publish("esp32.node.online", {"node": node, "hello": hello}, "esp32")
-                return ActionResult.success(f"{node.get('name')} conectado en {port}.", node=node, hello=hello)
+                return ActionResult.success(f"{node.get('name')} conectado por {transport} en {endpoint}.", node=node, hello=hello)
             except Exception as exc:
                 conn.last_error = str(exc)
                 self._close_connection(conn)
-                return ActionResult.failure(f"No pude conectar {node.get('name')} en {port}: {exc}", error=str(exc))
+                return ActionResult.failure(f"No pude conectar {node.get('name')} por {transport} en {endpoint}: {exc}", error=str(exc))
 
     def health_check(self, node_id: str) -> ActionResult:
         """Ping one node without creating a second serial connection."""
@@ -410,7 +513,7 @@ class ESP32Adapter:
         conn = self._connections[node["id"]]
         payload: dict[str, Any] = {"op": action, "device": device["id"]}
         if action == "on":
-            payload = {"op": "set", "device": device["id"], "value": 1}
+            payload = {"op": "set", "device": device["id"], "value": 100 if device.get("type") == "pwm_output" else 1}
         elif action == "off":
             payload = {"op": "set", "device": device["id"], "value": 0}
         elif action == "status":

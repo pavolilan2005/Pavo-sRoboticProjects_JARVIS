@@ -9,7 +9,8 @@ playwright
 pyautogui
 pyperclip
 pygetwindow
-opencv-python
+opencv-contrib-python==4.11.0.86
+mediapipe==0.10.35
 numpy
 mss
 psutil
@@ -21,6 +22,7 @@ youtube-transcript-api
 pywinauto; platform_system == "Windows"
 python-pptx
 PyQt6
+PyQt6-WebEngine
 pdfplumber
 PyPDF2
 python-docx
@@ -33,5 +35,3 @@ spotipy
 google-api-python-client
 google-auth-httplib2
 google-auth-oauthlib
-
-PyQt6-WebEngine

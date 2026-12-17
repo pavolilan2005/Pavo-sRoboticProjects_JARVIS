@@ -2,20 +2,21 @@
 
 ## Qué incluye
 
-- globo 3D integrado en la ventana principal;
-- transición de cámara tipo vuelo;
-- búsqueda de ciudades, monumentos, direcciones y países;
-- marcadores pulsantes;
-- selección directa sobre el planeta;
-- geocodificación inversa de puntos;
-- ubicación principal configurable;
-- ubicaciones guardadas;
-- vista global, órbita automática y modo visual holográfico/calles;
-- control mediante interfaz, comandos escritos y voz.
+- globo 3D de Cesium con mosaicos de imágenes satelitales;
+- acercamiento continuo hasta la resolución disponible para el lugar;
+- navegación libre con arrastre, rueda, inclinación y botones visibles de acercar/alejar;
+- vuelos animados a países, ciudades, monumentos, direcciones y coordenadas;
+- marcadores, ubicación principal, lugares guardados y selección directa;
+- alternancia entre imagen satelital y cartografía de calles;
+- respaldo local Blue Marble y Natural Earth cuando el visor web no esté disponible.
 
-## Abrir el mapa
+## Abrir y navegar
 
-Desde la interfaz pulsa `HOLOMAP`.
+Desde la interfaz pulsa `HOLOMAP`. Busca un sitio o unas coordenadas. El mapa
+vuela hasta centrar la coordenada bajo la retícula; después usa la rueda o los
+botones `+`/`−` para acercarte y arrastra el globo para rotar o cambiar la inclinación. `GLOBAL` vuelve a la vista planetaria y `CASA`
+regresa a la ubicación principal configurada. `VISTA: CALLES` cambia la imagen
+satelital por calles; vuelve a `VISTA: SATÉLITE` para regresar a la fotografía.
 
 También puedes escribir:
 
@@ -35,6 +36,20 @@ Jarvis, regresa a la vista global.
 Jarvis, ve a casa.
 ```
 
+## Fuentes y conectividad
+
+CesiumJS se carga desde su CDN y solicita los mosaicos de ArcGIS World Imagery
+o World Street Map conforme se mueve y acerca la cámara. Por eso la vista de
+calles y el acercamiento detallado requieren internet; la cobertura y nitidez
+cambian por región. ArcGIS World Street Map es un servicio raster legado que
+Esri ha programado retirar en diciembre de 2029; si deja de responder, usa la
+vista satelital. El proveedor muestra su atribución en el propio mapa.
+
+Si WebEngine o Cesium no cargan, JARVIS conserva un globo nativo con una textura
+Blue Marble local (enero de 2004) y fronteras Natural Earth. Ese respaldo sirve
+para navegación global y marcadores, pero no dispone de mosaicos detallados ni
+calles.
+
 ## Configuración
 
 `config/map.json` contiene idioma, vista inicial y ubicación principal.
@@ -43,34 +58,22 @@ Jarvis, ve a casa.
 
 `config/map_cache.json` se crea automáticamente y evita repetir consultas de geocodificación.
 
-## Dependencia visual
-
-El mapa requiere `PyQt6-WebEngine`. El instalador lo instala desde `requirements.txt`. Si no está disponible, JARVIS conserva todas las demás funciones y muestra un panel de diagnóstico en lugar del globo.
-
-## Conectividad
-
-El globo carga CesiumJS desde su distribución oficial y utiliza mosaicos OpenStreetMap. La búsqueda usa Nominatim con caché local y limitación a una consulta por segundo. El módulo está diseñado para uso personal y de bajo volumen.
-
 ## Arquitectura
 
 ```text
 Voz / UI / comando local
           │
           ▼
-map_navigation
-          │
-          ▼
 NavigationAdapter
-   ├── geocodificación
-   ├── caché
-   ├── lugares guardados
-   └── eventos
+   ├── geocodificación y caché
+   ├── ubicaciones guardadas
+   └── comandos de cámara
           │
           ▼
 HolographicMapWidget
           │
-          ▼
-CesiumJS 3D globe
+          ├── CesiumMapView → CesiumJS + ArcGIS World Imagery/World Street Map
+          └── HolographicGlobeView → respaldo local Blue Marble + Natural Earth
 ```
 
-La UI renderiza; `NavigationAdapter` es el dueño de la búsqueda, configuración y persistencia.
+La UI renderiza; `NavigationAdapter` gestiona búsqueda, configuración y persistencia.

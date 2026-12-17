@@ -15,6 +15,7 @@ import psutil
 
 from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
+    QAction,
     QColor,
     QBrush,
     QDragEnterEvent,
@@ -40,7 +41,8 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QStackedWidget,
     QPushButton,
-    QComboBox,
+    QMenu,
+    QToolButton,
     QSizePolicy,
     QTextEdit,
     QVBoxLayout,
@@ -59,6 +61,10 @@ def _base_dir() -> Path:
 BASE_DIR = _base_dir()
 CONFIG_DIR = BASE_DIR / "config"
 API_FILE = CONFIG_DIR / "api_keys.json"
+try:
+    APP_VERSION = (BASE_DIR / "VERSION.txt").read_text(encoding="utf-8").strip().split("-")[0]
+except OSError:
+    APP_VERSION = "3.6.3"
 
 _DEFAULT_W, _DEFAULT_H = 1240, 760
 _MIN_W, _MIN_H = 960, 640
@@ -585,7 +591,7 @@ class PavoHudCanvas(QWidget):
 
         p.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
         p.setPen(QPen(qcol(C.TEXT_DIM), 1))
-        p.drawText(QRectF(card.x(), card.y() + 30, card.width(), 14), Qt.AlignmentFlag.AlignCenter, "VOICE LINK · ESP32 SERIAL · DOMÓTICA")
+        p.drawText(QRectF(card.x(), card.y() + 30, card.width(), 14), Qt.AlignmentFlag.AlignCenter, "VOICE LINK · ESP32 USB / WI-FI · DOMÓTICA")
 
         # Voice waveform
         bar_count = len(self._bars)
@@ -1106,8 +1112,6 @@ class SetupOverlay(QWidget):
 class MainWindow(QMainWindow):
     _log_sig = pyqtSignal(str)
     _state_sig = pyqtSignal(str)
-    _esp32_status_sig = pyqtSignal(str, str, str)
-    _esp32_ports_sig = pyqtSignal(object, str)
     _confirm_sig = pyqtSignal(str, str, object)
     _map_open_sig = pyqtSignal()
     _map_fly_sig = pyqtSignal(float, float, float, str)
@@ -1116,6 +1120,8 @@ class MainWindow(QMainWindow):
     _map_marker_sig = pyqtSignal(float, float, str)
     _map_clear_sig = pyqtSignal()
     _map_global_sig = pyqtSignal()
+    _module_add_sig = pyqtSignal(str, str, object, str)
+    _module_remove_sig = pyqtSignal(str)
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -1130,12 +1136,12 @@ class MainWindow(QMainWindow):
 
         self.on_text_command = None
         self.on_interrupt_command = None
-        self.on_esp32_connect = None
-        self.on_esp32_refresh_ports = None
+        self.on_api_key_saved = None
         self.platform = None
         self._control_center = None
         self._muted = False
         self._current_file: str | None = None
+        self._module_views: dict[str, tuple[QWidget, QAction]] = {}
 
         central = QWidget()
         central.setStyleSheet(f"background: {C.VOID};")
@@ -1195,8 +1201,6 @@ class MainWindow(QMainWindow):
 
         self._log_sig.connect(self._log.append_log)
         self._state_sig.connect(self._apply_state)
-        self._esp32_status_sig.connect(self._apply_esp32_status)
-        self._esp32_ports_sig.connect(self._apply_esp32_ports)
         self._confirm_sig.connect(self._apply_confirm)
         self._map_open_sig.connect(self._open_map_page)
         self._map_fly_sig.connect(self._map_widget.fly_to)
@@ -1205,6 +1209,8 @@ class MainWindow(QMainWindow):
         self._map_marker_sig.connect(self._map_widget.add_marker)
         self._map_clear_sig.connect(self._map_widget.clear_markers)
         self._map_global_sig.connect(self._map_widget.map_view.global_view)
+        self._module_add_sig.connect(self._add_module_view)
+        self._module_remove_sig.connect(self._remove_module_view)
 
         self._overlay: SetupOverlay | None = None
         self._ready = self._check_config()
@@ -1227,8 +1233,17 @@ class MainWindow(QMainWindow):
 
         self._core_view_btn = QPushButton("◉  NÚCLEO")
         self._map_view_btn = QPushButton("◎  HOLOMAP")
-        self._control_view_btn = QPushButton("▦  CONTROL")
-        for button in (self._core_view_btn, self._map_view_btn, self._control_view_btn):
+        self._module_menu = QMenu(self)
+        self._module_menu.setStyleSheet(
+            f"QMenu{{background:#04111d;color:{C.CYAN2};border:1px solid {C.LINE};padding:5px;}}"
+            f"QMenu::item{{padding:8px 18px;}} QMenu::item:selected{{background:#0a2a3d;color:{C.WHITE};}}"
+        )
+        self._module_menu_btn = QToolButton()
+        self._module_menu_btn.setText("◇  MÓDULOS ▾")
+        self._module_menu_btn.setMenu(self._module_menu)
+        self._module_menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self._module_menu_btn.setEnabled(False)
+        for button in (self._core_view_btn, self._map_view_btn, self._module_menu_btn):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
             button.setFixedHeight(32)
@@ -1241,13 +1256,13 @@ class MainWindow(QMainWindow):
 
         self._core_view_btn.clicked.connect(self._show_core_page)
         self._map_view_btn.clicked.connect(self._open_map_page)
-        self._control_view_btn.clicked.connect(self._open_control_center)
+        self._mode_switcher_layout = row
         self._style_mode_buttons(0)
         return bar
 
     def _style_mode_buttons(self, active_index: int):
-        buttons = (self._core_view_btn, self._map_view_btn, self._control_view_btn)
-        colors = (C.CYAN, C.NAVIGATION, C.ANALYZING)
+        buttons = (self._core_view_btn, self._map_view_btn)
+        colors = (C.CYAN, C.NAVIGATION)
         for index, (button, color) in enumerate(zip(buttons, colors)):
             if index == active_index:
                 button.setStyleSheet(_button_style(C.VOID, color, color, C.WHITE, 11))
@@ -1257,6 +1272,7 @@ class MainWindow(QMainWindow):
     def _show_core_page(self):
         self._center_stack.setCurrentIndex(0)
         self._style_mode_buttons(0)
+        self._style_module_buttons(None)
         self._view_status.setText("CORE ONLINE")
         self._left_panel.show()
         self._right_panel.show()
@@ -1264,12 +1280,79 @@ class MainWindow(QMainWindow):
     def _open_map_page(self):
         self._center_stack.setCurrentIndex(1)
         self._style_mode_buttons(1)
+        self._style_module_buttons(None)
         self._view_status.setText("HOLOMAP ONLINE")
         # The map gets the full mission viewport; core telemetry returns when
         # the user switches back to NÚCLEO.
         self._left_panel.hide()
         self._right_panel.hide()
         self._map_widget.fade_in()
+
+    def _add_module_view(self, module_id: str, name: str, widget: QWidget, icon: str = "◇"):
+        if not isinstance(widget, QWidget):
+            self._log.append_log(f"ERR: La vista del módulo {name} no es un QWidget de PyQt6.")
+            return
+        if module_id in self._module_views:
+            self._remove_module_view(module_id)
+
+        action = QAction(f"{icon}  {name.upper()}", self._module_menu)
+        action.setCheckable(True)
+        action.triggered.connect(
+            lambda _checked=False, target_id=module_id: self._show_module_page(target_id)
+        )
+        self._module_menu.addAction(action)
+        self._center_stack.addWidget(widget)
+        self._module_views[module_id] = (widget, action)
+        self._module_menu_btn.setEnabled(True)
+        self._style_module_buttons(None)
+        self._log.append_log(f"CORE: Módulo {name} disponible en el menú MÓDULOS.")
+
+    def _remove_module_view(self, module_id: str):
+        entry = self._module_views.pop(module_id, None)
+        if entry is None:
+            return
+        widget, action = entry
+        was_current = self._center_stack.currentWidget() is widget
+        self._module_menu.removeAction(action)
+        self._center_stack.removeWidget(widget)
+        action.deleteLater()
+        widget.setParent(None)
+        widget.deleteLater()
+        if was_current:
+            self._show_core_page()
+        else:
+            self._style_module_buttons(None)
+
+    def _show_module_page(self, module_id: str):
+        entry = self._module_views.get(module_id)
+        if entry is None:
+            return
+        widget, _button = entry
+        self._center_stack.setCurrentWidget(widget)
+        self._style_mode_buttons(-1)
+        self._style_module_buttons(module_id)
+        self._view_status.setText(f"{module_id.replace('_', ' ').upper()} ONLINE")
+        self._left_panel.show()
+        self._right_panel.show()
+
+    def _style_module_buttons(self, active_id: str | None):
+        for module_id, (_widget, action) in self._module_views.items():
+            action.setChecked(module_id == active_id)
+        if active_id and active_id in self._module_views:
+            action = self._module_views[active_id][1]
+            module_name = action.text().split("  ", 1)[-1]
+            self._module_menu_btn.setText(f"◇  {module_name} ▾")
+            self._module_menu_btn.setStyleSheet(
+                f"QToolButton{{color:{C.VOID};background:{C.CYAN};border:1px solid {C.CYAN};border-radius:11px;padding:6px 10px;}}"
+                f"QToolButton:hover{{background:{C.WHITE};border-color:{C.WHITE};}} QToolButton::menu-indicator{{image:none;}}"
+            )
+        else:
+            self._module_menu_btn.setText("◇  MÓDULOS ▾")
+            self._module_menu_btn.setStyleSheet(
+                f"QToolButton{{color:{C.CYAN2};background:#030c16;border:1px solid {C.LINE};border-radius:11px;padding:6px 10px;}}"
+                f"QToolButton:hover{{background:#09243a;}} QToolButton::menu-indicator{{image:none;}}"
+            )
+        self._module_menu_btn.setEnabled(bool(self._module_views))
 
     def _run_map_action(self, action: str, payload: dict | None = None):
         if self.platform is None or not hasattr(self.platform, "navigation"):
@@ -1313,7 +1396,7 @@ class MainWindow(QMainWindow):
         title.setFont(QFont("Courier New", 20, QFont.Weight.Bold))
         title.setStyleSheet(f"color: {C.CYAN}; background: transparent; border: none;")
         brand.addWidget(title)
-        sub = QLabel("Domótica · ESP32 Serial Link · Asistente de Voz · Pavo's Robotic Projects")
+        sub = QLabel("Domótica · ESP32 USB / Wi-Fi · Asistente de Voz · Pavo's Robotic Projects")
         sub.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
         sub.setStyleSheet(f"color: {C.MAGENTA}; background: transparent; border: none;")
         brand.addWidget(sub)
@@ -1321,7 +1404,7 @@ class MainWindow(QMainWindow):
 
         lay.addStretch()
         lay.addWidget(PavoChip("PRP CORE", C.CYAN2))
-        lay.addWidget(PavoChip("ESP32 LINK", C.CYAN))
+        lay.addWidget(PavoChip(f"JARVIS {APP_VERSION}", C.CYAN))
         lay.addWidget(PavoChip("CYAN TECH", C.BLUE))
 
         clock_box = QVBoxLayout()
@@ -1376,7 +1459,7 @@ class MainWindow(QMainWindow):
         for text, color in [
             ("WAKE WORD", C.CYAN2),
             ("VOICE ENGINE", C.CYAN),
-            ("SERIAL ROUTER", C.MAGENTA),
+            ("NODE LINK · USB / WI-FI", C.MAGENTA),
             ("DOMOTIC CORE", C.BLUE),
         ]:
             chip = QLabel(f"◆  {text}")
@@ -1401,8 +1484,12 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(13, 13, 13, 13)
         lay.setSpacing(9)
 
-        lay.addWidget(NeonSection("ESP32 SERIAL LINK", C.CYAN2))
-        lay.addWidget(self._build_esp32_panel())
+        lay.addWidget(NeonSection("ENLACE DE NODOS", C.CYAN2))
+        node_info = QLabel("ESP-IDF · USB SERIAL 115200 · WI-FI TCP 8765\nConfigura nodos en Centro de Control y conéctalos desde DISPOSITIVOS.")
+        node_info.setWordWrap(True)
+        node_info.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
+        node_info.setStyleSheet(f"color:{C.TEXT_DIM};background:#050817;border:1px solid {C.LINE};border-radius:12px;padding:10px;")
+        lay.addWidget(node_info)
 
         lay.addWidget(NeonSection("BITÁCORA DE MISIÓN", C.CYAN))
         self._log = LogWidget()
@@ -1427,6 +1514,7 @@ class MainWindow(QMainWindow):
         control.setCursor(Qt.CursorShape.PointingHandCursor)
         control.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
         control.setStyleSheet(_button_style(C.CYAN2, C.CYAN, "#04202a", "#073447", 13))
+        control.setToolTip("Abrir configuración de Gemini, audio, ESP32 e integraciones")
         control.clicked.connect(self._open_control_center)
         lay.addWidget(control)
 
@@ -1455,143 +1543,6 @@ class MainWindow(QMainWindow):
         lay.addWidget(full)
 
         return w
-
-    def _build_esp32_panel(self) -> QWidget:
-        box = QFrame()
-        box.setStyleSheet(_panel_style(C.LINE, "#050817", 18))
-        lay = QVBoxLayout(box)
-        lay.setContentsMargins(10, 9, 10, 10)
-        lay.setSpacing(7)
-
-        self._esp32_status_lbl = QLabel("ESP32: SIN VERIFICAR")
-        self._esp32_status_lbl.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        self._esp32_status_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
-        lay.addWidget(self._esp32_status_lbl)
-
-        self._esp32_detail_lbl = QLabel("Selecciona un puerto COM y conecta")
-        self._esp32_detail_lbl.setWordWrap(True)
-        self._esp32_detail_lbl.setFont(QFont("Courier New", 7))
-        self._esp32_detail_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent; border: none;")
-        lay.addWidget(self._esp32_detail_lbl)
-
-        self._esp32_port_combo = QComboBox()
-        self._esp32_port_combo.setFixedHeight(34)
-        self._esp32_port_combo.setFont(QFont("Courier New", 8, QFont.Weight.Bold))
-        self._esp32_port_combo.setStyleSheet(f"""
-            QComboBox {{
-                background: #040817;
-                color: {C.WHITE};
-                border: 1px solid {C.LINE3};
-                border-radius: 12px;
-                padding: 5px 8px;
-            }}
-            QComboBox:hover {{ border: 1px solid {C.CYAN}; }}
-            QComboBox QAbstractItemView {{
-                background: #040817;
-                color: {C.WHITE};
-                selection-background-color: #0b3150;
-                border: 1px solid {C.LINE3};
-            }}
-        """)
-        lay.addWidget(self._esp32_port_combo)
-
-        row = QHBoxLayout()
-        row.setSpacing(7)
-
-        refresh = QPushButton("REFRESCAR")
-        refresh.setFixedHeight(30)
-        refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        refresh.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
-        refresh.setStyleSheet(_button_style(C.CYAN, C.LINE3, "#050817", "#091c36", 12))
-        refresh.clicked.connect(self._refresh_esp32_ports)
-        row.addWidget(refresh)
-
-        connect = QPushButton("CONECTAR")
-        connect.setFixedHeight(30)
-        connect.setCursor(Qt.CursorShape.PointingHandCursor)
-        connect.setFont(QFont("Courier New", 7, QFont.Weight.Bold))
-        connect.setStyleSheet(_button_style(C.EMERALD, C.EMERALD, "#062016", "#0a2d1d", 12))
-        connect.clicked.connect(self._connect_esp32_selected)
-        row.addWidget(connect)
-
-        lay.addLayout(row)
-        return box
-
-    def _refresh_esp32_ports(self):
-        try:
-            self._log.append_log("SYS: Buscando puertos seriales...")
-        except Exception:
-            pass
-        if self.on_esp32_refresh_ports:
-            threading.Thread(target=self.on_esp32_refresh_ports, daemon=True).start()
-
-    def _connect_esp32_selected(self):
-        if not hasattr(self, "_esp32_port_combo"):
-            return
-        port = self._esp32_port_combo.currentData() or self._esp32_port_combo.currentText().split(" ")[0].strip()
-        if not port:
-            self._apply_esp32_status("DISCONNECTED", "--", "no hay puerto seleccionado")
-            return
-        self._apply_esp32_status("CONNECTING", str(port), "probando enlace serial")
-        if self.on_esp32_connect:
-            threading.Thread(target=self.on_esp32_connect, args=(str(port),), daemon=True).start()
-
-    def _apply_esp32_ports(self, ports, current_port: str):
-        if not hasattr(self, "_esp32_port_combo"):
-            return
-        current_port = current_port or "COM6"
-        previous = self._esp32_port_combo.currentData() or current_port
-        self._esp32_port_combo.blockSignals(True)
-        self._esp32_port_combo.clear()
-
-        normalized = []
-        for item in ports or []:
-            if isinstance(item, dict):
-                port = str(item.get("port", "")).strip()
-                desc = str(item.get("description", port)).strip()
-            else:
-                port = str(item).strip()
-                desc = port
-            if port:
-                normalized.append((port, desc))
-
-        if not any(port == current_port for port, _ in normalized):
-            normalized.insert(0, (current_port, "puerto guardado"))
-
-        if not normalized:
-            normalized = [("COM6", "manual/default")]
-
-        selected_index = 0
-        for i, (port, desc) in enumerate(normalized):
-            label = f"{port}  ·  {desc}" if desc and desc != port else port
-            self._esp32_port_combo.addItem(label, port)
-            if port == previous or port == current_port:
-                selected_index = i
-
-        self._esp32_port_combo.setCurrentIndex(selected_index)
-        self._esp32_port_combo.blockSignals(False)
-
-    def _apply_esp32_status(self, status: str, port: str, message: str):
-        status = (status or "UNKNOWN").upper()
-        port = port or "--"
-        message = (message or "").strip()
-
-        if status == "ONLINE":
-            text = f"ESP32: EN LÍNEA · {port}"
-            color = C.EMERALD
-        elif status == "CONNECTING":
-            text = f"ESP32: CONECTANDO · {port}"
-            color = C.CYAN
-        elif status == "DISCONNECTED":
-            text = f"ESP32: DESCONECTADA · {port}"
-            color = C.RED
-        else:
-            text = f"ESP32: SIN VERIFICAR · {port}"
-            color = C.TEXT_DIM
-
-        self._esp32_status_lbl.setText(text)
-        self._esp32_status_lbl.setStyleSheet(f"color: {color}; background: transparent; border: none;")
-        self._esp32_detail_lbl.setText(message[:140] if message else "esperando comunicación serial")
 
     def _build_input_row(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -1724,9 +1675,13 @@ class MainWindow(QMainWindow):
         try:
             from control_center_ui import ControlCenterDialog
             if self._control_center is None:
-                self._control_center = ControlCenterDialog(self.platform, self)
+                self._control_center = ControlCenterDialog(
+                    self.platform,
+                    self,
+                    on_api_key_saved=self.on_api_key_saved,
+                )
             self._control_center.refresh_all()
-            self._control_center.show()
+            self._control_center.showNormal()
             self._control_center.raise_()
             self._control_center.activateWindow()
         except Exception as exc:
@@ -1878,7 +1833,13 @@ class JarvisUI:
     """
 
     def __init__(self, face_path: str, size=None):
-        self._app = QApplication.instance() or QApplication(sys.argv)
+        if QApplication.instance() is None:
+            # Cesium's WebEngine surface and other OpenGL widgets share Qt's
+            # graphics resources, so configure sharing before QApplication.
+            QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+            self._app = QApplication(sys.argv)
+        else:
+            self._app = QApplication.instance()
         self._app.setStyle("Fusion")
         self._win = MainWindow(face_path)
         if size:
@@ -1918,30 +1879,19 @@ class JarvisUI:
     def on_interrupt_command(self, cb):
         self._win.on_interrupt_command = cb
 
-    @property
-    def on_esp32_connect(self):
-        return self._win.on_esp32_connect
-
-    @on_esp32_connect.setter
-    def on_esp32_connect(self, cb):
-        self._win.on_esp32_connect = cb
-
-    @property
-    def on_esp32_refresh_ports(self):
-        return self._win.on_esp32_refresh_ports
-
-    @on_esp32_refresh_ports.setter
-    def on_esp32_refresh_ports(self, cb):
-        self._win.on_esp32_refresh_ports = cb
-
-    def update_esp32_ports(self, ports, current_port: str = ""):
-        self._win._esp32_ports_sig.emit(ports, current_port)
-
-    def set_esp32_status(self, status: str, port: str = "", message: str = ""):
-        self._win._esp32_status_sig.emit(status, port, message)
-
     def attach_platform(self, platform):
         self._win.platform = platform
+
+    def set_api_key_saved_callback(self, callback):
+        self._win.on_api_key_saved = callback
+        if self._win._control_center is not None:
+            self._win._control_center.on_api_key_saved = callback
+
+    def add_module_view(self, module_id: str, name: str, widget, icon: str = "◇"):
+        self._win._module_add_sig.emit(str(module_id), str(name), widget, str(icon))
+
+    def remove_module_view(self, module_id: str):
+        self._win._module_remove_sig.emit(str(module_id))
 
     def open_control_center(self):
         self._win._open_control_center()

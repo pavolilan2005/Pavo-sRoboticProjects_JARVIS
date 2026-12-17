@@ -24,4 +24,9 @@ logs/*.log
 *.orig
 config/.spotify_cache*
 
+# ESP-IDF local build output and Wi-Fi configuration
+firmware/esp32_node_espidf/build/
+firmware/esp32_node_espidf/sdkconfig
+firmware/esp32_node_espidf/sdkconfig.old
+
 config/map_cache.json

@@ -1,0 +1,10 @@
+{
+  "id": "mod_03_dev_studio",
+  "name": "DEV STUDIO",
+  "icon": "⌘",
+  "version": "1.0.0",
+  "order": 30,
+  "enabled": true,
+  "permissions": ["project_files", "run_python_on_user_request"],
+  "entry_point": "plugin.py:Plugin"
+}

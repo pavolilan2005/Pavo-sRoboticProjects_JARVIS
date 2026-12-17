@@ -1,0 +1,10 @@
+{
+  "id": "mod_07_integrations",
+  "name": "INTEGRACIONES",
+  "icon": "⇄",
+  "version": "1.0.0",
+  "order": 70,
+  "enabled": true,
+  "permissions": ["read_integration_configuration", "check_integrations_on_user_request"],
+  "entry_point": "plugin.py:Plugin"
+}

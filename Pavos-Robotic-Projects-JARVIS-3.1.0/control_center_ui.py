@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import threading
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -41,6 +44,12 @@ CYAN = "#00eaff"
 TEXT = "#e4fbff"
 DIM = "#6da8bb"
 RED = "#ff315f"
+CONFIG_BASE = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
+API_CONFIG_PATH = CONFIG_BASE / "config" / "api_keys.json"
 
 
 def button(text: str, danger: bool = False) -> QPushButton:
@@ -62,13 +71,105 @@ def line_edit(text: str = "", secret: bool = False) -> QLineEdit:
     return w
 
 
+class GeminiApiKeyDialog(QDialog):
+    """Edit the local Gemini key without displaying the stored value."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("JARVIS // Clave API de Gemini")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        self.setStyleSheet(f"background:{BG};color:{TEXT};")
+
+        root = QVBoxLayout(self)
+        title = QLabel("CONFIGURACIÓN DE GEMINI")
+        title.setFont(QFont("Courier New", 13, QFont.Weight.Bold))
+        title.setStyleSheet(f"color:{CYAN};padding:5px;")
+        root.addWidget(title)
+
+        self.key_status = QLabel(self._current_status())
+        self.key_status.setWordWrap(True)
+        self.key_status.setStyleSheet(f"color:{DIM};padding:4px;")
+        root.addWidget(self.key_status)
+
+        note = QLabel("La clave guardada no se muestra. Pega aquí la nueva clave para reemplazarla.")
+        note.setWordWrap(True)
+        root.addWidget(note)
+
+        self.key_input = line_edit(secret=True)
+        self.key_input.setPlaceholderText("Nueva API key de Gemini")
+        self.key_input.setMinimumHeight(38)
+        root.addWidget(self.key_input)
+
+        reveal = QCheckBox("Mostrar la clave mientras la escribo")
+        reveal.setStyleSheet(f"color:{DIM};")
+        reveal.stateChanged.connect(
+            lambda state: self.key_input.setEchoMode(
+                QLineEdit.EchoMode.Normal if state else QLineEdit.EchoMode.Password
+            )
+        )
+        root.addWidget(reveal)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = button("CANCELAR")
+        cancel.clicked.connect(self.reject)
+        save = button("GUARDAR Y RECONECTAR")
+        save.clicked.connect(self._save_key)
+        buttons.addWidget(cancel)
+        buttons.addWidget(save)
+        root.addLayout(buttons)
+
+    @staticmethod
+    def _current_status() -> str:
+        if not API_CONFIG_PATH.exists():
+            return "Estado: no hay una clave guardada."
+        try:
+            data = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return "Estado: el archivo de configuración no tiene el formato esperado."
+            return "Estado: clave configurada." if str(data.get("gemini_api_key", "")).strip() else "Estado: falta configurar una clave."
+        except (OSError, json.JSONDecodeError):
+            return "Estado: no se pudo leer el archivo de configuración."
+
+    def _save_key(self):
+        key = self.key_input.text().strip()
+        if not key:
+            QMessageBox.warning(self, "Clave requerida", "Escribe la nueva API key de Gemini.")
+            return
+        try:
+            if API_CONFIG_PATH.exists():
+                data = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("El archivo de configuración debe contener un objeto JSON.")
+            else:
+                data = {"os_system": "windows"}
+            data["gemini_api_key"] = key
+            API_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            temporary = API_CONFIG_PATH.with_suffix(API_CONFIG_PATH.suffix + ".tmp")
+            temporary.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            os.replace(temporary, API_CONFIG_PATH)
+        except (OSError, ValueError, json.JSONDecodeError):
+            QMessageBox.critical(
+                self,
+                "No se pudo guardar",
+                "No pude actualizar config/api_keys.json. Revisa el archivo y los permisos.",
+            )
+            return
+
+        self.accept()
+
+
 class ControlCenterDialog(QDialog):
     log_signal = pyqtSignal(str)
     refresh_signal = pyqtSignal()
 
-    def __init__(self, platform, parent=None):
+    def __init__(self, platform, parent=None, on_api_key_saved=None):
         super().__init__(parent)
         self.platform = platform
+        self.on_api_key_saved = on_api_key_saved
         self.setWindowTitle("Pavo's Robotic Projects // Centro de Control")
         self.resize(1180, 760)
         self.setMinimumSize(980, 620)
@@ -101,6 +202,7 @@ class ControlCenterDialog(QDialog):
         self.tabs.addTab(self._build_modes(), "MODOS")
         self.tabs.addTab(self._build_automations(), "AUTOMATIZACIONES")
         self.tabs.addTab(self._build_integrations(), "INTEGRACIONES")
+        self.tabs.addTab(self._build_modules(), "MÓDULOS")
         self.tabs.addTab(self._build_activity(), "ACTIVIDAD")
 
         self.status = QLabel("Listo.")
@@ -131,7 +233,31 @@ class ControlCenterDialog(QDialog):
             b.clicked.connect(callback)
             row.addWidget(b)
         lay.addLayout(row)
+
+        key_row = QHBoxLayout()
+        key_label = QLabel("La clave de Gemini se guarda localmente y se mantiene oculta.")
+        key_label.setStyleSheet(f"color:{DIM};")
+        key_row.addWidget(key_label, 1)
+        edit_key = button("CAMBIAR API KEY GEMINI")
+        edit_key.clicked.connect(self._open_gemini_api_key)
+        key_row.addWidget(edit_key)
+        lay.addLayout(key_row)
+
+        modules = button("GESTIONAR MÓDULOS")
+        modules.clicked.connect(lambda: self.tabs.setCurrentWidget(self.modules_page))
+        lay.addWidget(modules)
         return page
+
+    def _open_gemini_api_key(self):
+        dialog = GeminiApiKeyDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._show_status("Clave de Gemini guardada; solicitando reconexión.")
+        if callable(self.on_api_key_saved):
+            try:
+                self.on_api_key_saved()
+            except Exception:
+                self._show_status("Clave guardada. JARVIS tomará la clave en la próxima conexión.")
 
     # ------------------------------- map --------------------------------
     def _build_map(self) -> QWidget:
@@ -385,12 +511,12 @@ class ControlCenterDialog(QDialog):
     def _build_nodes(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
-        info = QLabel("Cada nodo representa una ESP32 con protocolo 'jarvis-node-v1'. La conexión serial pertenece únicamente al núcleo PRP.")
+        info = QLabel("Configura aquí cada nodo ESP32. Elige USB serial o Wi-Fi TCP; para Wi-Fi indica la IP y el puerto del servidor ESP-IDF (8765 por defecto).")
         info.setWordWrap(True)
         info.setStyleSheet(f"color:{DIM};")
         lay.addWidget(info)
-        self.nodes_table = QTableWidget(0, 8)
-        self.nodes_table.setHorizontalHeaderLabels(["ID", "Nombre", "Puerto", "Baud", "Protocolo", "Activo", "En línea", "Último error"])
+        self.nodes_table = QTableWidget(0, 11)
+        self.nodes_table.setHorizontalHeaderLabels(["ID", "Nombre", "Transporte", "Puerto COM", "Baud", "Host / IP", "TCP", "Protocolo", "Activo", "En línea", "Último error"])
         self._style_table(self.nodes_table)
         lay.addWidget(self.nodes_table, 1)
         row = QHBoxLayout()
@@ -398,8 +524,6 @@ class ControlCenterDialog(QDialog):
             ("AGREGAR", self._add_node_row),
             ("ELIMINAR", self._delete_node_row),
             ("GUARDAR", self._save_nodes),
-            ("CONECTAR", self._connect_selected_node),
-            ("SINCRONIZAR PINES", self._sync_selected_node),
             ("ACTUALIZAR", self._load_nodes),
         ]
         for text, cb in actions:
@@ -411,26 +535,73 @@ class ControlCenterDialog(QDialog):
 
     def _load_nodes(self):
         nodes = self.platform.esp32.list_nodes()
+        ports = self.platform.esp32.list_ports()
         self.nodes_table.setRowCount(0)
         for node in nodes:
             row = self.nodes_table.rowCount()
             self.nodes_table.insertRow(row)
             values = [
-                node.get("id", ""), node.get("name", ""), node.get("port", ""),
-                node.get("baudrate", 115200), node.get("protocol", "jarvis-node-v1"),
+                node.get("id", ""), node.get("name", ""), node.get("transport", "serial"),
+                node.get("port", "COM6"), node.get("baudrate", 115200), node.get("host", ""),
+                node.get("tcp_port", 8765), node.get("protocol", "jarvis-node-v1"),
                 "sí" if node.get("enabled", True) else "no",
                 "ONLINE" if node.get("online") else "OFFLINE",
                 node.get("last_error", ""),
             ]
             for col, value in enumerate(values):
+                if col == 2:
+                    self.nodes_table.setCellWidget(row, col, self._node_transport_combo(str(value)))
+                    continue
+                if col == 3:
+                    self.nodes_table.setCellWidget(row, col, self._serial_port_combo(ports, str(value)))
+                    continue
                 self.nodes_table.setItem(row, col, QTableWidgetItem(str(value)))
 
     def _add_node_row(self):
         row = self.nodes_table.rowCount()
         self.nodes_table.insertRow(row)
-        defaults = [f"esp32_{row+1}", f"ESP32 {row+1}", "COM6", "115200", "jarvis-node-v1", "sí", "OFFLINE", ""]
+        defaults = [f"esp32_{row+1}", f"ESP32 {row+1}", "serial", "COM6", "115200", "", "8765", "jarvis-node-v1", "sí", "OFFLINE", ""]
         for col, value in enumerate(defaults):
+            if col == 2:
+                self.nodes_table.setCellWidget(row, col, self._node_transport_combo(str(value)))
+                continue
+            if col == 3:
+                self.nodes_table.setCellWidget(row, col, self._serial_port_combo(self.platform.esp32.list_ports(), str(value)))
+                continue
             self.nodes_table.setItem(row, col, QTableWidgetItem(value))
+
+    def _node_transport_combo(self, selected: str) -> QComboBox:
+        combo = QComboBox()
+        combo.setStyleSheet(self._combo_style())
+        combo.addItem("USB SERIAL", "serial")
+        combo.addItem("WI-FI / TCP", "wifi")
+        index = combo.findData("wifi" if selected.lower() in {"wifi", "tcp"} else "serial")
+        combo.setCurrentIndex(max(0, index))
+        return combo
+
+    def _serial_port_combo(self, ports: list[dict], selected: str) -> QComboBox:
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setStyleSheet(self._combo_style())
+        choices = [
+            (str(item.get("port", "")).strip(), str(item.get("description", "")).strip())
+            for item in ports
+            if str(item.get("port", "")).strip()
+        ]
+        if selected and not any(port.upper() == selected.upper() for port, _ in choices):
+            choices.insert(0, (selected, "puerto guardado"))
+        for port, description in choices:
+            combo.addItem(f"{port} · {description}" if description and description != port else port, port)
+        if selected:
+            index = next((i for i in range(combo.count()) if str(combo.itemData(i)).upper() == selected.upper()), -1)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            else:
+                combo.setEditText(selected)
+        if not choices:
+            combo.setEditText(selected or "COM6")
+        combo.setToolTip("Selecciona un puerto serial detectado o escribe el puerto manualmente.")
+        return combo
 
     def _delete_node_row(self):
         row = self.nodes_table.currentRow()
@@ -448,33 +619,19 @@ class ControlCenterDialog(QDialog):
                 self.platform.esp32.save_node({
                     "id": self._cell(self.nodes_table, row, 0),
                     "name": self._cell(self.nodes_table, row, 1),
-                    "port": self._cell(self.nodes_table, row, 2),
-                    "baudrate": int(self._cell(self.nodes_table, row, 3) or 115200),
-                    "protocol": self._cell(self.nodes_table, row, 4) or "jarvis-node-v1",
-                    "enabled": self._cell(self.nodes_table, row, 5).lower() not in {"no", "false", "0"},
-                    "transport": "serial",
+                    "transport": (self._cell(self.nodes_table, row, 2) or "serial").lower(),
+                    "port": self._cell(self.nodes_table, row, 3),
+                    "baudrate": int(self._cell(self.nodes_table, row, 4) or 115200),
+                    "host": self._cell(self.nodes_table, row, 5),
+                    "tcp_port": int(self._cell(self.nodes_table, row, 6) or 8765),
+                    "protocol": self._cell(self.nodes_table, row, 7) or "jarvis-node-v1",
+                    "enabled": self._cell(self.nodes_table, row, 8).lower() not in {"no", "false", "0"},
                 })
             self._show_status("Nodos guardados.")
             self._load_nodes()
             self._load_node_choices()
         except Exception as exc:
             QMessageBox.critical(self, "Error", str(exc))
-
-    def _selected_node_id(self) -> str:
-        row = self.nodes_table.currentRow()
-        return self._cell(self.nodes_table, row, 0) if row >= 0 else ""
-
-    def _connect_selected_node(self):
-        node_id = self._selected_node_id()
-        if node_id:
-            self._run_background(lambda: self.platform.esp32.connect(node_id))
-
-    def _sync_selected_node(self):
-        node_id = self._selected_node_id()
-        if not node_id:
-            return
-        if QMessageBox.question(self, "Sincronizar GPIO", "Esto reemplazará la configuración de pines guardada en la ESP32. ¿Continuar?") == QMessageBox.StandardButton.Yes:
-            self._run_background(lambda: self.platform.execute("esp32.sync", {"node": node_id}, confirmed=True))
 
     # ----------------------------- devices ------------------------------
     def _build_devices(self) -> QWidget:
@@ -490,17 +647,13 @@ class ControlCenterDialog(QDialog):
             ("ELIMINAR", self._delete_device_row),
             ("GUARDAR", self._save_devices),
             ("GUARDAR + SINCRONIZAR", self._save_and_sync_devices),
-            ("ENCENDER", lambda: self._test_device("on")),
-            ("APAGAR", lambda: self._test_device("off")),
-            ("ALTERNAR", lambda: self._test_device("toggle")),
-            ("ESTADO", lambda: self._test_device("status")),
             ("ACTUALIZAR", self._load_devices),
         ]:
             b = button(text, danger=text == "ELIMINAR")
             b.clicked.connect(cb)
             row.addWidget(b)
         lay.addLayout(row)
-        note = QLabel("Cambiar GPIO aquí no requiere modificar JARVIS. Con firmware jarvis-node-v1, guarda y luego sincroniza el nodo.")
+        note = QLabel("Este panel define nombres, alias, nodo y GPIO. Para encender o apagar periféricos, usa el árbol interactivo del módulo DISPOSITIVOS.")
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{DIM};")
         lay.addWidget(note)
@@ -581,13 +734,6 @@ class ControlCenterDialog(QDialog):
             return " | ".join(messages)
 
         self._run_background(worker)
-
-    def _test_device(self, action: str):
-        row = self.devices_table.currentRow()
-        if row < 0:
-            return
-        device_id = self._cell(self.devices_table, row, 0)
-        self._run_background(lambda: self.platform.execute("domotics.control", {"device": device_id, "action": action}))
 
     # ----------------------------- routines -----------------------------
     def _build_routines(self) -> QWidget:
@@ -976,31 +1122,56 @@ class ControlCenterDialog(QDialog):
         self.integration_widgets: dict[str, QLineEdit] = {}
 
         obs_box = self._section("OBS WebSocket 5.x")
-        obs_form = QFormLayout(obs_box)
+        obs_layout = QVBoxLayout(obs_box)
+        obs_layout.setContentsMargins(8, 8, 8, 8)
+        obs_layout.setSpacing(6)
+        obs_description = QLabel("Conecta OBS Studio para consultar su estado y controlar escenas, grabación y transmisión desde JARVIS.")
+        obs_description.setWordWrap(True)
+        obs_description.setStyleSheet(f"color:{DIM}; border:none; padding:0 2px;")
+        obs_layout.addWidget(obs_description)
+        obs_form = QFormLayout()
         for key, label, secret in [("obs.host", "Host", False), ("obs.port", "Puerto", False), ("obs.password", "Contraseña", True)]:
             w = line_edit(secret=secret); self.integration_widgets[key] = w; obs_form.addRow(label, w)
+        obs_layout.addLayout(obs_form)
         lay.addWidget(obs_box)
 
         spotify_box = self._section("Spotify Web API")
-        spotify_form = QFormLayout(spotify_box)
+        spotify_layout = QVBoxLayout(spotify_box)
+        spotify_layout.setContentsMargins(8, 8, 8, 8)
+        spotify_layout.setSpacing(6)
+        spotify_description = QLabel("Vincula tu cuenta para buscar música y controlar la reproducción y el dispositivo activo.")
+        spotify_description.setWordWrap(True)
+        spotify_description.setStyleSheet(f"color:{DIM}; border:none; padding:0 2px;")
+        spotify_layout.addWidget(spotify_description)
+        spotify_form = QFormLayout()
         for key, label, secret in [
             ("spotify.client_id", "Client ID", False), ("spotify.client_secret", "Client Secret", True),
             ("spotify.redirect_uri", "Redirect URI", False), ("spotify.preferred_device", "Dispositivo preferido", False),
         ]:
             w = line_edit(secret=secret); self.integration_widgets[key] = w; spotify_form.addRow(label, w)
+        spotify_layout.addLayout(spotify_form)
         lay.addWidget(spotify_box)
 
         gmail_box = self._section("Gmail API")
-        gmail_form = QFormLayout(gmail_box)
+        gmail_layout = QVBoxLayout(gmail_box)
+        gmail_layout.setContentsMargins(8, 8, 8, 8)
+        gmail_layout.setSpacing(6)
+        gmail_description = QLabel("Autoriza OAuth local para consultar, buscar y marcar mensajes de Gmail como leídos.")
+        gmail_description.setWordWrap(True)
+        gmail_description.setStyleSheet(f"color:{DIM}; border:none; padding:0 2px;")
+        gmail_layout.addWidget(gmail_description)
+        gmail_form = QFormLayout()
         for key, label in [("gmail.credentials_path", "Credenciales OAuth"), ("gmail.token_path", "Token")]:
             w = line_edit(); self.integration_widgets[key] = w; gmail_form.addRow(label, w)
+        gmail_layout.addLayout(gmail_form)
         lay.addWidget(gmail_box)
 
         row = QHBoxLayout()
         save = button("GUARDAR INTEGRACIONES"); save.clicked.connect(self._save_integrations); row.addWidget(save)
-        test_obs = button("PROBAR OBS"); test_obs.clicked.connect(lambda: self._run_background(lambda: self.platform.execute("obs.status"))); row.addWidget(test_obs)
-        test_sp = button("PROBAR SPOTIFY"); test_sp.clicked.connect(lambda: self._run_background(lambda: self.platform.execute("spotify.status"))); row.addWidget(test_sp)
-        test_mail = button("AUTORIZAR/PROBAR GMAIL"); test_mail.clicked.connect(lambda: self._run_background(lambda: self.platform.execute("gmail.status"))); row.addWidget(test_mail)
+        note = QLabel("OBS, Spotify y Gmail se operan desde el módulo INTEGRACIONES.")
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color:{DIM};")
+        row.addWidget(note, 1)
         lay.addLayout(row)
         lay.addStretch()
         return page
@@ -1022,6 +1193,89 @@ class ControlCenterDialog(QDialog):
             cfg["obs"]["port"] = 4455
         self.platform.save_integrations(cfg)
         self._show_status("Integraciones guardadas.")
+
+    # ------------------------------ modules -----------------------------
+    def _build_modules(self) -> QWidget:
+        page = QWidget()
+        self.modules_page = page
+        lay = QVBoxLayout(page)
+        info = QLabel(
+            "Estado de las extensiones descubiertas. Recargar vuelve a importar el código "
+            "del módulo seleccionado y ejecuta su ciclo de cierre e inicio."
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet(f"color:{DIM};")
+        lay.addWidget(info)
+
+        self.module_empty = QLabel("No hay módulos opcionales instalados.")
+        self.module_empty.setStyleSheet(f"color:{DIM};padding:12px;")
+        lay.addWidget(self.module_empty)
+
+        self.module_table = QTableWidget(0, 5)
+        self.module_table.setHorizontalHeaderLabels(["ID", "NOMBRE", "VERSIÓN", "ESTADO", "ERROR"])
+        self.module_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.module_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.module_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.module_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.module_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.module_table.setStyleSheet(self._text_style())
+        lay.addWidget(self.module_table, 1)
+
+        row = QHBoxLayout()
+        refresh = button("ACTUALIZAR LISTA")
+        refresh.clicked.connect(self._load_modules)
+        reload_module = button("RECARGAR SELECCIONADO")
+        reload_module.clicked.connect(self._reload_selected_module)
+        row.addWidget(refresh)
+        row.addWidget(reload_module)
+        row.addStretch()
+        lay.addLayout(row)
+        self._load_modules()
+        return page
+
+    def _load_modules(self):
+        modules = self.platform.module_loader.list_modules()
+        self.module_empty.setVisible(not modules)
+        self.module_table.setVisible(bool(modules))
+        self.module_table.setRowCount(len(modules))
+        labels = {
+            "loaded": "CARGADO",
+            "faulted": "FALLÓ",
+            "disabled": "DESHABILITADO",
+            "loading": "CARGANDO",
+            "discovered": "DETECTADO",
+            "unloaded": "DESCARGADO",
+        }
+        for row, module in enumerate(modules):
+            values = (
+                module["id"],
+                module["name"],
+                module["version"],
+                labels.get(module["state"], module["state"].upper()),
+                str(module.get("error", ""))[:240],
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 4 and value:
+                    item.setToolTip(value)
+                self.module_table.setItem(row, column, item)
+
+    def _reload_selected_module(self):
+        row = self.module_table.currentRow()
+        module_id = self._cell(self.module_table, row, 0) if row >= 0 else ""
+        if not module_id:
+            self._show_status("Selecciona un módulo para recargarlo.")
+            return
+        try:
+            loaded = self.platform.module_loader.reload_sync(module_id)
+            self._load_modules()
+            self._show_status(
+                f"Módulo {module_id} recargado." if loaded
+                else f"Módulo {module_id} no pudo cargarse; revisa su error."
+            )
+        except Exception as exc:
+            self._load_modules()
+            QMessageBox.critical(self, "Error al recargar módulo", str(exc))
 
     # ----------------------------- activity -----------------------------
     def _build_activity(self) -> QWidget:
@@ -1050,9 +1304,11 @@ class ControlCenterDialog(QDialog):
         self._load_modes()
         self._load_automations()
         self._load_integrations()
+        self._load_modules()
         self._load_activity()
         status = self.platform.status()
         active_modes = [m["name"] for m in status["modes"] if m.get("active")]
+        loaded_modules = sum(1 for module in status["modules"] if module.get("state") == "loaded")
         self.dashboard_summary.setPlainText(
             "PAVO'S ROBOTIC PROJECTS // JARVIS\n\n"
             f"Capacidades registradas: {status['capabilities']}\n"
@@ -1062,6 +1318,7 @@ class ControlCenterDialog(QDialog):
             f"Nodos ESP32: {len(status['nodes'])}\n"
             f"Dispositivos domóticos: {len(status['devices'])}\n"
             f"Módulo de navegación: disponible\n\n"
+            f"Módulos opcionales cargados: {loaded_modules}/{len(status['modules'])}\n\n"
             "Desde este panel puedes cambiar GPIO, nombres, alias y funciones; crear rutinas; "
             "activar modos persistentes; y configurar OBS, Spotify y Gmail sin editar Python."
         )
@@ -1093,6 +1350,19 @@ class ControlCenterDialog(QDialog):
 
     @staticmethod
     def _cell(table: QTableWidget, row: int, col: int) -> str:
+        widget = table.cellWidget(row, col)
+        if isinstance(widget, QComboBox):
+            current_text = widget.currentText().strip()
+            if widget.currentIndex() >= 0 and current_text == widget.itemText(widget.currentIndex()):
+                data = widget.currentData()
+                if data:
+                    return str(data).strip()
+            if current_text:
+                return current_text.split(" · ", 1)[0].strip()
+            if widget.currentData():
+                data = widget.currentData()
+                return str(data).strip()
+            return ""
         item = table.item(row, col)
         return item.text().strip() if item else ""
 

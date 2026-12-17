@@ -94,8 +94,7 @@ def _setup_logging() -> logging.Logger:
 
 LOGGER = _setup_logging()
 
-# The ESP32 adapter in prp_core/adapters/esp32.py is the only serial owner.
-ESP32_HEALTH_INTERVAL = float(os.getenv("JARVIS_ESP32_HEALTH_INTERVAL", "10"))
+# The ESP32 adapter owns both USB serial and Wi-Fi/TCP node connections.
 
 
 def _get_api_key() -> str:
@@ -118,9 +117,9 @@ def _load_system_prompt() -> str:
     except Exception as exc:
         LOGGER.warning("Could not load system prompt: %s", exc)
         return (
-            "You are JARVIS, Tony Stark's AI assistant. "
-            "Be concise, direct, and always use the provided tools to complete tasks. "
-            "Never simulate or guess results — always call the appropriate tool."
+            "Eres JARVIS, el asistente personal de Pavo's Robotic Projects. "
+            "Habla en el idioma del usuario con calma, precisión y cercanía; sé conciso y usa humor seco solo de forma ocasional. "
+            "No imites personajes ficticios ni afirmes acciones que no hayas confirmado. Usa las herramientas disponibles y comunica la incertidumbre con honestidad."
         )
 
 _CTRL_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
@@ -236,7 +235,14 @@ class AudioReconfigureRequested(RuntimeError):
     pass
 
 
-def _contains_exception(exc: BaseException, expected_type: type[BaseException]) -> bool:
+class ApiKeyReconfigureRequested(RuntimeError):
+    pass
+
+
+def _contains_exception(
+    exc: BaseException,
+    expected_type: type[BaseException] | tuple[type[BaseException], ...],
+) -> bool:
     if isinstance(exc, expected_type):
         return True
     nested = getattr(exc, "exceptions", None)
@@ -893,6 +899,7 @@ class JarvisLive:
         self._pending_text_commands: deque[str] = deque(maxlen=8)
         self._session_handle: str | None = None
         self._audio_restart_event: asyncio.Event | None = None
+        self._reconnect_event: asyncio.Event | None = None
         self._last_mic_rms = 0.0
         self._input_device_name = "not opened"
 
@@ -940,11 +947,6 @@ class JarvisLive:
         self.ui.on_text_command = self._on_text_command
         if hasattr(self.ui, "on_interrupt_command"):
             self.ui.on_interrupt_command = self.interrupt
-        if hasattr(self.ui, "on_esp32_connect"):
-            self.ui.on_esp32_connect = self._on_esp32_connect
-        if hasattr(self.ui, "on_esp32_refresh_ports"):
-            self.ui.on_esp32_refresh_ports = self._on_esp32_refresh_ports
-
         # PRP orchestration core. It is the sole owner of integrations,
         # including every ESP32 serial connection.
         self.platform = PRPPlatform(BASE_DIR, ui=self.ui)
@@ -956,14 +958,9 @@ class JarvisLive:
         self._prepare_audio_runtime()
         if hasattr(self.ui, "attach_platform"):
             self.ui.attach_platform(self.platform)
+        if hasattr(self.ui, "set_api_key_saved_callback"):
+            self.ui.set_api_key_saved_callback(self._on_api_key_saved)
 
-        current_port = self._current_esp32_port()
-        self._ui_call(
-            "update_esp32_ports",
-            self.platform.esp32.list_ports(),
-            current_port,
-        )
-        self._ui_call("set_esp32_status", "UNKNOWN", current_port, "sin verificar")
 
     def _prepare_audio_runtime(self) -> None:
         settings = self.platform.audio.load()
@@ -997,6 +994,18 @@ class JarvisLive:
         else:
             self._prepare_audio_runtime()
 
+    def _on_api_key_saved(self) -> None:
+        self._ui_log("SYS: Clave de Gemini guardada; solicitando reconexión.")
+        loop = self._loop
+        event = self._reconnect_event
+        if loop and loop.is_running() and event:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                LOGGER.debug("Gemini reconnect request arrived during shutdown")
+        else:
+            LOGGER.info("Gemini API key saved; it will be read by the next session")
+
     def _request_mic_calibration(self) -> None:
         if self._loop and self._loop.is_running():
             try:
@@ -1025,6 +1034,28 @@ class JarvisLive:
             return
         await self._audio_restart_event.wait()
         raise AudioReconfigureRequested("audio settings changed")
+
+    async def _credential_restart_watchdog(self) -> None:
+        if self._reconnect_event is None:
+            return
+        await self._reconnect_event.wait()
+        raise ApiKeyReconfigureRequested("Gemini API key changed")
+
+    async def _wait_for_reconnect(self, delay: float) -> None:
+        event = self._reconnect_event
+        if event is None:
+            await asyncio.sleep(delay)
+            return
+        if event.is_set():
+            event.clear()
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            if event.is_set():
+                event.clear()
 
     def _ui_call_direct(self, method: str, *args) -> None:
         fn = getattr(self.ui, method, None)
@@ -1090,39 +1121,6 @@ class JarvisLive:
     def _ui_state(self, state: str) -> None:
         self._ui_call("set_state", state)
 
-    def _current_esp32_node(self) -> dict | None:
-        nodes = self.platform.esp32.list_nodes()
-        enabled = [node for node in nodes if node.get("enabled", True)]
-        return (enabled or nodes or [None])[0]
-
-    def _current_esp32_port(self) -> str:
-        node = self._current_esp32_node()
-        return str((node or {}).get("port", "")).strip() or "--"
-
-    def _save_selected_esp32_port(self, port: str) -> dict:
-        port = str(port or "").strip()
-        if not port:
-            raise ValueError("Puerto serial vacío.")
-
-        nodes = self.platform.esp32.list_nodes()
-        node = next(
-            (item for item in nodes if str(item.get("port", "")).upper() == port.upper()),
-            None,
-        )
-        if node is None:
-            node = self._current_esp32_node() or {
-                "id": "esp32_principal",
-                "name": "ESP32 Principal",
-                "transport": "serial",
-                "protocol": "jarvis-node-v1",
-                "baudrate": 115200,
-                "enabled": True,
-            }
-            node = dict(node)
-            node["port"] = port
-            node = self.platform.esp32.save_node(node)
-        return node
-
     def _current_mic_threshold(self) -> float:
         return max(
             self._mic_min_rms,
@@ -1180,7 +1178,7 @@ class JarvisLive:
 
         if command in {"/help", "/ayuda"}:
             self._ui_log(
-                "SYS: Comandos locales: /status, /ports, /esp32 COMx, /home "
+                "SYS: Comandos locales: /status, /home "
                 "dispositivo acción, /routines, /routine nombre, /mode start|stop|status nombre, "
                 "/media acción [valor], /obs acción [valor], /map [lugar], /pc, /mail, /notifications, "
                 "/control, /sleep, /wake, /stop, /mic, /mic calibrate, /mic devices, /audio."
@@ -1188,19 +1186,10 @@ class JarvisLive:
         elif command == "/status":
             self._ui_log(
                 f"SYS: state={self._idle_state()} | session={'online' if self.session else 'offline'} "
-                f"| ESP32={self._current_esp32_port()} | mic_threshold={self._current_mic_threshold():.1f} "
+                f"| nodos_ESP32={len(self.platform.esp32.list_nodes())} | mic_threshold={self._current_mic_threshold():.1f} "
                 f"| audio={RECEIVE_SAMPLE_RATE}->{self._output_sample_rate}Hz "
                 f"| mic={self._input_device_name}"
             )
-        elif command == "/ports":
-            ports = self._on_esp32_refresh_ports()
-            names = ", ".join(p["port"] for p in ports) or "ninguno"
-            self._ui_log(f"SYS: Puertos disponibles: {names}")
-        elif command == "/esp32":
-            if value:
-                self._on_esp32_connect(value)
-            else:
-                self._on_esp32_connect(self._current_esp32_port())
         elif command == "/sleep":
             self._force_sleep("local command")
         elif command == "/wake":
@@ -1318,6 +1307,15 @@ class JarvisLive:
         if self._handle_local_text_command(text):
             return
 
+        fast_path_result = self.platform.try_fast_path(text)
+        if fast_path_result is not None:
+            self._wake_for_command("typed module fast-path")
+            prefix = "JARVIS LOCAL" if fast_path_result.ok else "ERR"
+            self._ui_log(f"{prefix}: {fast_path_result.message}")
+            if fast_path_result.ok and self.session and fast_path_result.message:
+                self.speak(fast_path_result.message)
+            return
+
         if not self._loop or not self.session:
             self._pending_text_commands.append(text)
             self._ui_log("SYS: JARVIS está reconectando; comando guardado temporalmente.")
@@ -1352,37 +1350,6 @@ class JarvisLive:
                 text = f"Jarvis, {text}"
             self._wake_for_command("queued typed command")
             await self._send_text(text)
-
-    def _on_esp32_refresh_ports(self):
-        ports = self.platform.esp32.list_ports()
-        self._ui_call("update_esp32_ports", ports, self._current_esp32_port())
-        return ports
-
-    def _on_esp32_connect(self, port: str):
-        try:
-            node = self._save_selected_esp32_port(port)
-        except Exception as exc:
-            self._ui_call("set_esp32_status", "DISCONNECTED", str(port or "--"), str(exc))
-            self._ui_log(f"ERR: No se pudo guardar el puerto ESP32: {exc}")
-            return
-
-        selected_port = str(node.get("port", "--"))
-        node_id = str(node.get("id", "esp32_principal"))
-        self._ui_log(f"SYS: Puerto ESP32 seleccionado: {selected_port}")
-        self._ui_call("set_esp32_status", "CONNECTING", selected_port, "probando enlace serial")
-
-        def worker():
-            result = self.platform.esp32.connect(node_id)
-            self._ui_call(
-                "set_esp32_status",
-                "ONLINE" if result.ok else "DISCONNECTED",
-                selected_port,
-                result.message,
-            )
-            state = "en línea" if result.ok else "desconectada"
-            self._ui_log(f"ESP32: {state} en {selected_port} — {result.message}")
-
-        threading.Thread(target=worker, name="ESP32Connect", daemon=True).start()
 
     def interrupt(self):
         if not self._loop:
@@ -1616,16 +1583,27 @@ class JarvisLive:
         )
 
         parts = [time_ctx, wake_protocol, domotica_protocol, nexus_protocol, map_protocol]
+        module_capabilities = self.platform.registry.list("plugin")
+        if module_capabilities:
+            available_tools = ", ".join(item["name"] for item in module_capabilities)
+            parts.append(
+                "[OPTIONAL MODULES]\n"
+                "Optional modules expose the following callable capabilities: "
+                f"{available_tools}. Use a declared module capability when it matches the request. "
+                "If a module tool reports a fault, do not claim it succeeded.\n"
+            )
         if mem_str:
             parts.append(mem_str)
         parts.append(sys_prompt)
+
+        tool_declarations = [*TOOL_DECLARATIONS, *self.platform.module_loader.tool_declarations()]
 
         config_kwargs = {
             "response_modalities": ["AUDIO"],
             "output_audio_transcription": {},
             "input_audio_transcription": {},
             "system_instruction": "\n".join(parts),
-            "tools": [{"function_declarations": TOOL_DECLARATIONS}],
+            "tools": [{"function_declarations": tool_declarations}],
             "speech_config": types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
@@ -1778,7 +1756,7 @@ class JarvisLive:
             elif name in {
                 "run_routine", "manage_mode", "media_control", "obs_control",
                 "pc_status", "email_center", "notification_center", "map_navigation"
-            }:
+            } or self.platform.module_loader.owns_tool(name):
                 action_result = await loop.run_in_executor(
                     None, lambda: self.platform.tool_call(name, args)
                 )
@@ -1825,43 +1803,6 @@ class JarvisLive:
             id=fc.id, name=name,
             response={"result": result}
         )
-
-    async def _esp32_status_watchdog(self):
-        await asyncio.sleep(1.0)
-        while True:
-            try:
-                ports = self.platform.esp32.list_ports()
-                node = self._current_esp32_node()
-                port = str((node or {}).get("port", "")).strip() or "--"
-                self._ui_call("update_esp32_ports", ports, port)
-
-                if node and node.get("enabled", True):
-                    result = await asyncio.to_thread(
-                        self.platform.esp32.health_check,
-                        str(node.get("id")),
-                    )
-                    self._ui_call(
-                        "set_esp32_status",
-                        "ONLINE" if result.ok else "DISCONNECTED",
-                        port,
-                        result.message,
-                    )
-                else:
-                    self._ui_call(
-                        "set_esp32_status",
-                        "UNKNOWN",
-                        port,
-                        "no hay un nodo ESP32 habilitado",
-                    )
-            except Exception as exc:
-                self._ui_call(
-                    "set_esp32_status",
-                    "DISCONNECTED",
-                    self._current_esp32_port(),
-                    str(exc),
-                )
-                LOGGER.warning("ESP32 watchdog error: %s", exc)
-            await asyncio.sleep(max(3.0, ESP32_HEALTH_INTERVAL))
 
     async def _guard_task(self, task_name: str, coroutine):
         try:
@@ -2170,14 +2111,16 @@ class JarvisLive:
                 stream.close()
 
     async def run(self):
-        client = genai.Client(
-            api_key=_get_api_key(),
-            http_options={"api_version": "v1beta"},
-        )
+        self._loop = asyncio.get_running_loop()
+        self._reconnect_event = asyncio.Event()
         reconnect_delay = 1.0
 
         while True:
             try:
+                client = genai.Client(
+                    api_key=_get_api_key(),
+                    http_options={"api_version": "v1beta"},
+                )
                 LOGGER.info("Connecting to Gemini Live model %s", LIVE_MODEL)
                 self._ui_state("THINKING")
                 config = self._build_config()
@@ -2226,18 +2169,23 @@ class JarvisLive:
                         name="sleep-watchdog",
                     )
                     tg.create_task(
-                        self._guard_task("esp32-watchdog", self._esp32_status_watchdog()),
-                        name="esp32-watchdog",
-                    )
-                    tg.create_task(
                         self._audio_restart_watchdog(),
                         name="audio-restart",
+                    )
+                    tg.create_task(
+                        self._credential_restart_watchdog(),
+                        name="credential-restart",
                     )
 
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if _contains_exception(exc, AudioReconfigureRequested):
+                if _contains_exception(exc, ApiKeyReconfigureRequested):
+                    LOGGER.info("Gemini API key changed; reconnecting with saved credentials")
+                    self._ui_log("SYS: Reconectando Gemini con la nueva clave...")
+                    self._session_handle = None
+                    reconnect_delay = 0.2
+                elif _contains_exception(exc, AudioReconfigureRequested):
                     LOGGER.info("Restarting Live session to apply audio settings")
                     self._ui_log("SYS: Reiniciando audio con la nueva configuración...")
                     reconnect_delay = 0.2
@@ -2260,7 +2208,7 @@ class JarvisLive:
             self._ui_log(
                 f"SYS: Reconectando en {reconnect_delay:.0f}s..."
             )
-            await asyncio.sleep(reconnect_delay)
+            await self._wait_for_reconnect(reconnect_delay)
             reconnect_delay = min(30.0, reconnect_delay * 2.0)
 
 def main():

@@ -1,0 +1,10 @@
+{
+  "id": "mod_05_device_tree",
+  "name": "DISPOSITIVOS",
+  "icon": "⌁",
+  "version": "1.0.0",
+  "order": 50,
+  "enabled": true,
+  "permissions": ["read_esp32_configuration", "serial_or_wifi_connection_on_user_request", "control_iot_on_user_request"],
+  "entry_point": "plugin.py:Plugin"
+}
